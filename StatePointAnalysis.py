@@ -46,7 +46,6 @@ Date Last Modified - 08/17/2021
 import matplotlib.pyplot as plt
 import numpy as np
 import numpy.linalg
-from mpmath import lambertw
 
 # Constants #
 NUMBER_OF_TANKS = 3  # Number of clarifiers
@@ -272,46 +271,67 @@ def oper_round(ref, val):
 
 def find_state_point(sludge_volume_index, mixed_liquor_ss, q_in):
     """
-    This function analytically calculates the most efficient operational state point such that the entirety of the
-    SUR line remains under the settling flux curve to maintain a stable sludge blanket while also maximizing energy
-    efficiency.
+    This function computes the minimum RAS flow rate such that the entirety of the
+    SUR line from the state point (MLSS) to the underflow intercept remains under or
+    tangent to the Vesilind settling flux curve to maintain a stable sludge blanket.
 
-    Starting by determining the peak of the settling flux curve, a linear approximation of the falling tail of the
-    curve, under which the state point appears, can be calculated.  The "Lambert W" function is applied to further solve
-    the equation in which the unknown appears both within and without the exponential (e) function.
+    The exact tangency point on the falling concave-up tail of the Vesilind flux curve
+    G(X) = v0 * X * exp(-k * X) is found via bisection on the exact tangency residual.
+    If the state point already lies above the settling flux curve, a ValueError is raised.
 
-    The end result is the recommended RAS flow rate at which the operator should run the secondary clarifier, given the
-    current conditions.  This function will print and return the raw Q_RAS and the rounded Q_RAS for readability, and it
-    will also plot the SPA graph in a new figure.
+    This function prints and returns the raw Q_RAS and the rounded Q_RAS, and plots
+    the SPA graph in a new figure.
     """
 
-    # Solids concentration at which flux peaks (dy/dx = 0)
-    flux_peak = 1 / (alpha + beta*sludge_volume_index)  # g/L
+    if sludge_volume_index < 0 or mixed_liquor_ss <= 0 or q_in <= 0:
+        raise ValueError("sludge_volume_index must be >= 0, and mixed_liquor_ss and q_in must be > 0.")
 
-    # Two points to the right of peak for exponential approximation
-    x_sp_1, x_sp_2 = map(lambda x: x*flux_peak, (3, 6))  # g/L; solids concentrations
-    y_sp_1, y_sp_2 = map(flux, [x_sp_1, x_sp_2], [sludge_volume_index]*2)  # lb/ft2-d; corresponding fluxes
+    total_area = NUMBER_OF_TANKS * TANK_AREA
+    mgd_to_flux_slope = convert(1.0, "mgd")
+    state_point_flux = (q_in * mgd_to_flux_slope / total_area) * mixed_liquor_ss
+    settling_flux_at_mlss = flux(mixed_liquor_ss, sludge_volume_index)
 
-    # Y = A*e^(k*X) --> ln(Y) = k*X + lnA (linearization of exponential function)
-    x_arr = np.array([[x_sp_1, 1],
-                      [x_sp_2, 1]])  # k coefficients plus lnA constants
-    y_arr = np.array([np.log(y_sp_1),
-                      np.log(y_sp_2)])  # Natural logarithms of Y values
+    if state_point_flux > settling_flux_at_mlss:
+        raise ValueError(
+            "Clarifier overloaded: state point flux "
+            f"({state_point_flux:.3f} lb/ft2-d) exceeds settling flux "
+            f"({settling_flux_at_mlss:.3f} lb/ft2-d) at MLSS={mixed_liquor_ss} g/L."
+        )
 
-    k_sp, nat_log_a = np.linalg.solve(x_arr, y_arr)  # L/g, ln(lb/ft2-d); estimates for line
-    a = np.exp(nat_log_a)  # lb/ft2-d; exponential coefficient
+    # Vesilind settling exponent k (L/g); flux inflection point is at 2 / k
+    k = alpha + beta * sludge_volume_index
 
-    # Apply Lambert W function to calculate q_ras
-    w_input = -convert(q_in, "mgd") * mixed_liquor_ss / (NUMBER_OF_TANKS*TANK_AREA*a*np.exp(mixed_liquor_ss*k_sp + 1))
-    lamb_w = min(map(lambertw, [w_input]*2, [0, -1]))  # W func gives two solutions, take the smaller
+    def tangency_residual(x):
+        g = flux(x, sludge_volume_index)
+        g_prime = g * (1.0 / x - k)
+        return -g_prime * (x - mixed_liquor_ss) - (state_point_flux - g)
 
-    # Calculate operating variable, q_ras
-    q_ras = float((q_in * mixed_liquor_ss * k_sp) / lamb_w)  # mgd; convert to Python float
+    # For x >= max(MLSS, 2/k), G''(x) >= 0 so tangency_residual strictly decreases
+    lo = max(mixed_liquor_ss, 2.0 / k)
+    if tangency_residual(lo) <= 0.0:
+        x_tangent = lo
+    else:
+        hi = max(lo + 1.0, 2.0 / k + 1.0)
+        while tangency_residual(hi) >= 0.0:
+            hi *= 2.0
+        for _ in range(100):
+            mid = 0.5 * (lo + hi)
+            if tangency_residual(mid) > 0.0:
+                lo = mid
+            else:
+                hi = mid
+            if hi - lo <= 1e-13 * max(1.0, mid):
+                break
+        x_tangent = 0.5 * (lo + hi)
+
+    # Underflow flux slope at tangency equals -G'(x_tangent)
+    q_u = float(flux(x_tangent, sludge_volume_index) * (k - 1.0 / x_tangent))
+    q_ras = float(q_u * total_area / mgd_to_flux_slope)
     op_qras = oper_round(q_in, q_ras)  # Round for ease of input, up for conservatism
 
     # Plot State Point Analysis Graph
     underflow_x_intercept = solids_underflow_calc(q_in, q_ras, mixed_liquor_ss, TANK_AREA, NUMBER_OF_TANKS)[0][1]  # g/L
-    solids_max = round(underflow_x_intercept / 5) * 5  # g/L; Max solids conc. on x-axis rounded to multiple of 5
+    solids_max = max(5, int(np.ceil(underflow_x_intercept / 5)) * 5)  # g/L; multiple of 5 covering x-intercept
 
     plot_spa(q_in, op_qras, TANK_AREA, NUMBER_OF_TANKS, sludge_volume_index, mixed_liquor_ss, solids_max=solids_max)
 
@@ -321,4 +341,5 @@ def find_state_point(sludge_volume_index, mixed_liquor_ss, q_in):
 
 # Test Run
 alpha, beta, delta, gamma = def_constants(test)
-Qras = find_state_point(SVI, MLSS, Qin)[1]
+if __name__ == "__main__":
+    Qras = find_state_point(SVI, MLSS, Qin)[1]
